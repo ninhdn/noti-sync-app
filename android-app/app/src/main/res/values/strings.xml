@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">NotiSync Dual</string>
+    <string name="listener_service_label">NotiSync Dual Listener</string>
+    <string name="channel_incoming_name">Thông báo đồng bộ từ máy kia</string>
+    <string name="channel_incoming_desc">Hiển thị thông báo được mã hóa chuyển tiếp từ điện thoại ghép đôi</string>
+    <string name="channel_keepalive_name">Dịch vụ đồng bộ nền</string>
+    <string name="channel_keepalive_desc">Duy trì kết nối WebSocket thời gian thực trên HyperOS / ROM nội địa</string>
+</resources>
