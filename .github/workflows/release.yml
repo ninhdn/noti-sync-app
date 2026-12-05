@@ -1,0 +1,99 @@
+name: Release APK
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare release signing keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p android-app/keystore
+          if [ -n "${KEYSTORE_BASE64}" ]; then
+            echo "${KEYSTORE_BASE64}" | base64 --decode > android-app/keystore/noti-sync-release.jks
+            if [ -n "${KEYSTORE_PASSWORD}" ] || [ -n "${KEY_ALIAS}" ] || [ -n "${KEY_PASSWORD}" ]; then
+              printf 'storeFile=../keystore/noti-sync-release.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+                "${KEYSTORE_PASSWORD:-NotiSyncRelease2026!}" \
+                "${KEY_ALIAS:-notisync}" \
+                "${KEY_PASSWORD:-NotiSyncRelease2026!}" > android-app/keystore/keystore.properties
+            fi
+          else
+            keytool -genkeypair -v \
+              -keystore android-app/keystore/noti-sync-release.jks \
+              -storetype PKCS12 \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias notisync \
+              -storepass "NotiSyncRelease2026!" \
+              -keypass "NotiSyncRelease2026!" \
+              -dname "CN=NotiSync Dual, OU=Release, O=NotiSync, L=VN, S=VN, C=VN"
+          fi
+
+      - name: Build signed Release APK
+        working-directory: android-app
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Verify APK signature & prepare asset
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp android-app/app/build/outputs/apk/release/app-release.apk dist/NotiSync-Dual.apk
+          APKSIGNER="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "${APKSIGNER}" ]; then
+            "${APKSIGNER}" verify --print-certs dist/NotiSync-Dual.apk
+          fi
+          sha256sum dist/NotiSync-Dual.apk > dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG_NAME="${GITHUB_REF_NAME}"
+          else
+            TAG_NAME="${INPUT_TAG}"
+          fi
+          SHA256="$(awk '{print $1}' dist/SHA256SUMS.txt)"
+          NOTES=$(printf '## NotiSync Dual %s\n\n- Tải trực tiếp file **NotiSync-Dual.apk** bên dưới để cài đặt trên Android 8.0+.\n- **SHA-256:** `%s`\n' "${TAG_NAME}" "${SHA256}")
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" dist/NotiSync-Dual.apk --clobber
+            gh release edit "${TAG_NAME}" --title "NotiSync Dual ${TAG_NAME}" --notes "${NOTES}"
+          else
+            gh release create "${TAG_NAME}" dist/NotiSync-Dual.apk \
+              --title "NotiSync Dual ${TAG_NAME}" \
+              --notes "${NOTES}"
+          fi
