@@ -3,6 +3,7 @@ package com.personal.notisync.network
 import com.personal.notisync.model.AckRequest
 import com.personal.notisync.model.AckResponse
 import com.personal.notisync.model.DeviceRegistrationRequest
+import com.personal.notisync.model.DeviceUnregisterRequest
 import com.personal.notisync.model.PendingResponse
 import com.personal.notisync.model.RoomStatusResponse
 import com.personal.notisync.model.SyncPayload
@@ -60,6 +61,28 @@ class SyncApiClient(
             okHttpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     throw IOException("register HTTP ${resp.code}: ${resp.body?.string().orEmpty()}")
+                }
+            }
+        }
+    }
+
+    suspend fun unregisterDevice(
+        serverUrl: String,
+        roomId: String,
+        authToken: String,
+        deviceId: String,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val url = roomUrl(serverUrl, roomId, "unregister")
+            val payloadStr = json.encodeToString(DeviceUnregisterRequest(deviceId = deviceId))
+            val req = Request.Builder()
+                .url(url)
+                .header("X-Room-Auth", authToken)
+                .post(payloadStr.toRequestBody(jsonMediaType))
+                .build()
+            okHttpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw IOException("unregister HTTP ${resp.code}: ${resp.body?.string().orEmpty()}")
                 }
             }
         }

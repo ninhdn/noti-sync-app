@@ -29,6 +29,9 @@ function pemToPkcs8Buffer(pem: string): ArrayBuffer {
     .replace(/-----BEGIN PRIVATE KEY-----/g, '')
     .replace(/-----END PRIVATE KEY-----/g, '')
     .replace(/\s+/g, '');
+  if (!base64Body) {
+    throw new Error('Empty FCM private key PEM');
+  }
   const binary = atob(base64Body);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
@@ -125,6 +128,7 @@ export interface FcmSendResult {
   skipped?: boolean;
   status?: number;
   error?: string;
+  invalidToken?: boolean;
 }
 
 export async function sendFcmHighPriority(
@@ -180,7 +184,19 @@ export async function sendFcmHighPriority(
     });
     if (!resp.ok) {
       const errText = await resp.text().catch(() => '');
-      return { ok: false, status: resp.status, error: errText };
+      if (resp.status === 401 && env.FCM_CLIENT_EMAIL) {
+        const oauthEndpoint =
+          env.FCM_OAUTH_ENDPOINT_OVERRIDE ?? 'https://oauth2.googleapis.com/token';
+        tokenCache.delete(`${env.FCM_CLIENT_EMAIL}::${oauthEndpoint}`);
+      }
+      const upperErr = errText.toUpperCase();
+      const invalidToken =
+        resp.status === 404 ||
+        (resp.status === 400 &&
+          (upperErr.includes('UNREGISTERED') ||
+            upperErr.includes('INVALID_ARGUMENT') ||
+            upperErr.includes('NOT A VALID FCM REGISTRATION TOKEN')));
+      return { ok: false, status: resp.status, error: errText, invalidToken };
     }
     return { ok: true, status: resp.status };
   } catch (err) {

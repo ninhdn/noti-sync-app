@@ -744,4 +744,82 @@ class DualPhoneEndToEndSimulationTest {
         assertEquals(50, logs.size)
         assertEquals("Tiêu đề 60", logs.first().title)
     }
+
+    @Test
+    fun tc07_emptyTitleOrBodySyncAndTestNotificationBypassWhitelist() = runBlocking {
+        pairAndConnectBoth()
+
+        // Empty title / empty body must decrypt cleanly (GCM tag-only ciphertext for "")
+        val emptyBodyCandidate = NotificationCandidate(
+            packageName = "com.zing.zalo",
+            appName = "Zalo",
+            title = "Chỉ có tiêu đề",
+            body = "",
+            flags = 0,
+            isOngoing = false,
+            isSyncedExtra = false,
+            timestamp = System.currentTimeMillis(),
+        )
+        val out = poco.coordinator.onLocalNotificationCaptured(emptyBodyCandidate)
+        assertTrue(out is OutboundOutcome.Sent)
+        waitUntil(2_000L) { mi15.displayer.shown.size == 1 }
+        assertEquals("[Từ POCO X4 GT - Zalo] Chỉ có tiêu đề", mi15.displayer.shown.first().formattedTitle)
+        assertEquals("", mi15.displayer.shown.first().body)
+
+        // sendTestNotification() must succeed even if whitelist is empty
+        poco.prefs.selectedPackages = emptySet()
+        val testOut = poco.coordinator.sendTestNotification()
+        assertTrue(testOut is OutboundOutcome.Sent)
+        waitUntil(2_000L) { mi15.displayer.shown.size == 2 }
+        assertTrue(mi15.displayer.shown[1].formattedTitle.contains("Zalo (Test)"))
+    }
+
+    @Test
+    fun tc08_outOfOrderDelayedOutboxStillDeliveredWhenSinceZero() = runBlocking {
+        pairAndConnectBoth(connectSockets = false)
+
+        val t0 = System.currentTimeMillis()
+        // Queue an older offline notification on POCO (simulate offline)
+        val realUrl = poco.prefs.serverUrl
+        poco.prefs.serverUrl = "http://127.0.0.1:1"
+        val offlineOld = poco.coordinator.onLocalNotificationCaptured(
+            NotificationCandidate(
+                packageName = "com.zing.zalo",
+                appName = "Zalo",
+                title = "Tin cũ khi offline",
+                body = "Nội dung cũ t0",
+                flags = 0,
+                isOngoing = false,
+                isSyncedExtra = false,
+                timestamp = t0,
+            ),
+        )
+        assertTrue(offlineOld is OutboundOutcome.QueuedOffline)
+
+        // Restore network on POCO, Mi 15 Pro connects and receives a newer message t0+5000 FIRST
+        poco.prefs.serverUrl = realUrl
+        mi15.startWebSocket()
+        mi15.awaitWsConnected()
+
+        val newer = poco.coordinator.onLocalNotificationCaptured(
+            NotificationCandidate(
+                packageName = "com.zing.zalo",
+                appName = "Zalo",
+                title = "Tin mới hơn",
+                body = "Nội dung mới t0+5000",
+                flags = 0,
+                isOngoing = false,
+                isSyncedExtra = false,
+                timestamp = t0 + 5000L,
+            ),
+        )
+        assertTrue(newer is OutboundOutcome.Sent)
+        waitUntil(2_000L) { mi15.displayer.shown.size == 1 }
+
+        // Now POCO flushes the older outbox item (timestamp t0 < lastReceivedTimestamp)
+        val flushed = poco.coordinator.flushOutbox()
+        assertEquals(1, flushed)
+        waitUntil(2_000L) { mi15.displayer.shown.size == 2 }
+        assertEquals("Nội dung cũ t0", mi15.displayer.shown[1].body)
+    }
 }

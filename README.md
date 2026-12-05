@@ -44,7 +44,15 @@ npx wrangler secret put FCM_PRIVATE_KEY
 
 ## 3. Build & Cài đặt APK lên 2 Điện thoại
 
-### Build APK (đã ký sẵn keystore tại `android-app/keystore/noti-sync-release.jks`)
+### Build Debug APK (không cần keystore)
+```bash
+cd android-app
+./gradlew assembleDebug
+```
+File APK đầu ra: `android-app/app/build/outputs/apk/debug/app-debug.apk`
+
+### Build Release APK (cần tạo keystore riêng, vì `*.jks` không đẩy lên Git)
+Tạo file `android-app/keystore/noti-sync-release.jks` (và `keystore.properties` nếu muốn tùy biến mật khẩu/alias), sau đó chạy:
 ```bash
 cd android-app
 ./gradlew assembleRelease
@@ -53,7 +61,7 @@ File APK đầu ra: `android-app/app/build/outputs/apk/release/app-release.apk`
 
 ### Cài đặt qua ADB hoặc chép trực tiếp file APK
 ```bash
-adb install -r android-app/app/build/outputs/apk/release/app-release.apk
+adb install -r android-app/app/build/outputs/apk/debug/app-debug.apk
 ```
 
 ---
@@ -74,10 +82,16 @@ adb install -r android-app/app/build/outputs/apk/release/app-release.apk
 
 ---
 
-## 5. Chạy Toàn bộ Mô phỏng & Kiểm thử Tự động (TC00 – TC06)
+## 5. Chạy Toàn bộ Mô phỏng & Kiểm thử Tự động (TC00 – TC08)
 
+Trên Linux / macOS / GitHub Actions:
 ```bash
 bash scripts/run_e2e_simulation.sh
+```
+
+Trên Windows PowerShell:
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/run_e2e_simulation.ps1
 ```
 Lệnh này tự động chạy:
 1. Typecheck & Vitest cho `backend-worker` (Durable Object + FCM RS256 JWT).

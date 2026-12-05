@@ -37,19 +37,39 @@ export async function sha256Hex(input: string): Promise<string> {
     .join('');
 }
 
+export function constantTimeEqual(a: string, b: string): boolean {
+  const encoder = new TextEncoder();
+  const aBytes = encoder.encode(a);
+  const bBytes = encoder.encode(b);
+  const len = Math.max(aBytes.length, bBytes.length);
+  let diff = aBytes.length ^ bBytes.length;
+  for (let i = 0; i < len; i++) {
+    diff |= (aBytes[i] ?? 0) ^ (bBytes[i] ?? 0);
+  }
+  return diff === 0;
+}
+
 export function isValidSyncPayload(obj: unknown): obj is SyncPayload {
   if (!obj || typeof obj !== 'object') return false;
   const p = obj as Record<string, unknown>;
   return (
     typeof p.sync_id === 'string' &&
     p.sync_id.length > 0 &&
+    p.sync_id.length <= 128 &&
     typeof p.source_device_id === 'string' &&
     p.source_device_id.length > 0 &&
+    p.source_device_id.length <= 128 &&
+    (p.source_device_name === undefined ||
+      (typeof p.source_device_name === 'string' && p.source_device_name.length <= 128)) &&
     typeof p.package_name === 'string' &&
     p.package_name.length > 0 &&
+    p.package_name.length <= 256 &&
     typeof p.app_name === 'string' &&
+    p.app_name.length <= 128 &&
     typeof p.title_encrypted === 'string' &&
+    p.title_encrypted.length <= 8192 &&
     typeof p.body_encrypted === 'string' &&
+    p.body_encrypted.length <= 16384 &&
     typeof p.timestamp === 'number' &&
     Number.isFinite(p.timestamp)
   );
@@ -59,7 +79,16 @@ export class SyncRoomDO {
   constructor(
     private readonly ctx: DurableObjectState,
     private readonly env: Env,
-  ) {}
+  ) {
+    if (
+      typeof WebSocketRequestResponsePair !== 'undefined' &&
+      typeof this.ctx.setWebSocketAutoResponse === 'function'
+    ) {
+      this.ctx.setWebSocketAutoResponse(
+        new WebSocketRequestResponsePair('{"type":"ping"}', '{"type":"pong"}'),
+      );
+    }
+  }
 
   private getQueueTtlMs(): number {
     const parsed = Number(this.env.QUEUE_TTL_MS);
@@ -70,9 +99,11 @@ export class SyncRoomDO {
     request: Request,
     url: URL,
     allowInitialize: boolean,
+    allowQueryAuth: boolean,
   ): Promise<{ ok: true } | { ok: false; response: Response }> {
-    const rawToken =
-      request.headers.get('X-Room-Auth') ?? url.searchParams.get('auth');
+    const headerToken = request.headers.get('X-Room-Auth');
+    const queryToken = allowQueryAuth ? url.searchParams.get('auth') : null;
+    const rawToken = headerToken ?? queryToken;
     if (!rawToken || rawToken.trim().length < 8) {
       return {
         ok: false,
@@ -94,7 +125,7 @@ export class SyncRoomDO {
       return { ok: true };
     }
 
-    if (storedHash !== incomingHash) {
+    if (!constantTimeEqual(storedHash, incomingHash)) {
       return {
         ok: false,
         response: jsonResponse({ error: 'Unauthorized room token' }, 401),
@@ -116,12 +147,14 @@ export class SyncRoomDO {
     return (await this.ctx.storage.get<Record<string, number>>(KEY_SEEN_IDS)) ?? {};
   }
 
-  private async saveSeenIds(seen: Record<string, number>): Promise<void> {
-    const entries = Object.entries(seen).sort((a, b) => a[1] - b[1]);
+  private async saveSeenIds(seen: Record<string, number>, now = Date.now()): Promise<void> {
+    const entries = Object.entries(seen)
+      .filter(([, expiresAt]) => expiresAt > now)
+      .sort((a, b) => a[1] - b[1]);
     const trimmed =
       entries.length > MAX_SEEN_IDS
         ? Object.fromEntries(entries.slice(entries.length - MAX_SEEN_IDS))
-        : seen;
+        : Object.fromEntries(entries);
     await this.ctx.storage.put(KEY_SEEN_IDS, trimmed);
   }
 
@@ -221,7 +254,13 @@ export class SyncRoomDO {
     };
     await this.ctx.storage.put(`${QUEUE_PREFIX}${payload.sync_id}`, queuedItem);
     seen[payload.sync_id] = now + ttlMs;
-    await this.saveSeenIds(seen);
+    await this.saveSeenIds(seen, now);
+
+    const desiredAlarm = now + ttlMs + 5000;
+    const existingAlarm = await this.ctx.storage.getAlarm?.();
+    if (!existingAlarm || existingAlarm > desiredAlarm) {
+      await this.ctx.storage.setAlarm?.(desiredAlarm);
+    }
 
     const devices = await this.getDevices();
     const peerDevices = Object.values(devices).filter(
@@ -256,10 +295,25 @@ export class SyncRoomDO {
       const results = await Promise.allSettled(
         fcmTargets.map((d) => sendFcmHighPriority(this.env, d.fcm_token!, payload)),
       );
-      for (const r of results) {
-        if (r.status === 'fulfilled' && r.value.ok) {
-          deliveredFcm++;
+      let devicesModified = false;
+      results.forEach((r, idx) => {
+        if (r.status === 'fulfilled') {
+          if (r.value.ok) {
+            deliveredFcm++;
+          } else if (r.value.invalidToken) {
+            const targetId = fcmTargets[idx].device_id;
+            if (devices[targetId]?.fcm_token) {
+              devices[targetId] = {
+                ...devices[targetId],
+                fcm_token: undefined,
+              };
+              devicesModified = true;
+            }
+          }
         }
+      });
+      if (devicesModified) {
+        await this.saveDevices(devices);
       }
     }
 
@@ -304,14 +358,44 @@ export class SyncRoomDO {
     return ackedCount;
   }
 
+  async alarm(): Promise<void> {
+    const now = Date.now();
+    await this.listQueueItems(now);
+    const seen = await this.getSeenIds();
+    await this.saveSeenIds(seen, now);
+  }
+
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
     const allowInit = path === '/register';
 
-    const authResult = await this.verifyAuth(request, url, allowInit);
+    const authResult = await this.verifyAuth(request, url, allowInit, path === '/ws');
     if (!authResult.ok) {
       return authResult.response;
+    }
+
+    if (request.method === 'POST' && path === '/unregister') {
+      const body = (await request.json().catch(() => null)) as { device_id?: string } | null;
+      const deviceId = body?.device_id?.trim();
+      if (!deviceId) {
+        return jsonResponse({ error: 'device_id is required' }, 400);
+      }
+      const devices = await this.getDevices();
+      const removed = Boolean(devices[deviceId]);
+      if (removed) {
+        delete devices[deviceId];
+        await this.saveDevices(devices);
+      }
+      const sockets = this.ctx.getWebSockets(deviceId);
+      for (const ws of sockets) {
+        try {
+          ws.close(1000, 'unregistered');
+        } catch {
+          // Ignore already-closed sockets
+        }
+      }
+      return jsonResponse({ ok: true, removed });
     }
 
     if (request.method === 'POST' && path === '/register') {

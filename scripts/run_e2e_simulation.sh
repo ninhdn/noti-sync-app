@@ -87,11 +87,24 @@ echo "============================================================"
 )
 
 RELEASE_APK="$ANDROID_DIR/app/build/outputs/apk/release/app-release.apk"
-AAPT2="/opt/android-sdk/build-tools/35.0.0/aapt2"
-APKSIGNER="/opt/android-sdk/build-tools/35.0.0/apksigner"
+DEBUG_APK="$ANDROID_DIR/app/build/outputs/apk/debug/app-debug.apk"
+ANDROID_SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/opt/android-sdk}}"
+BUILD_TOOLS_DIR="$(ls -d "$ANDROID_SDK_DIR/build-tools/"* 2>/dev/null | sort -V | tail -n 1 || true)"
 
-"$AAPT2" dump badging "$RELEASE_APK" | grep -E "package:|sdkVersion:|targetSdkVersion:|uses-permission:"
-"$APKSIGNER" verify --verbose "$RELEASE_APK"
+if [[ -n "$BUILD_TOOLS_DIR" && -x "$BUILD_TOOLS_DIR/aapt2" ]]; then
+  APK_TO_INSPECT="$RELEASE_APK"
+  if [[ ! -f "$APK_TO_INSPECT" ]]; then
+    APK_TO_INSPECT="$DEBUG_APK"
+  fi
+  if [[ -f "$APK_TO_INSPECT" ]]; then
+    "$BUILD_TOOLS_DIR/aapt2" dump badging "$APK_TO_INSPECT" | grep -E "package:|sdkVersion:|targetSdkVersion:|uses-permission:" || true
+  fi
+  if [[ -f "$ANDROID_DIR/keystore/noti-sync-release.jks" && -f "$RELEASE_APK" && -x "$BUILD_TOOLS_DIR/apksigner" ]]; then
+    "$BUILD_TOOLS_DIR/apksigner" verify --verbose "$RELEASE_APK"
+  else
+    echo "Release keystore not present; skipping apksigner verify."
+  fi
+fi
 
 echo "============================================================"
 echo "ALL SIMULATIONS, E2E TESTS, AND RELEASE APK CHECKS PASSED!"

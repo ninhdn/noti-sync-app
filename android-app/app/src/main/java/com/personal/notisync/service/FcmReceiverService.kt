@@ -8,7 +8,10 @@ import com.personal.notisync.model.SyncPayload
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 
 class FcmReceiverService : FirebaseMessagingService() {
 
@@ -30,9 +33,16 @@ class FcmReceiverService : FirebaseMessagingService() {
         val payload = parseDataMap(remoteMessage.data) ?: return
         val app = applicationContext as? NotiSyncApp ?: return
 
-        fcmScope.launch {
-            app.coordinator.onRemotePayloadReceived(payload, SyncCoordinator.CHANNEL_FCM)
+        runBlocking {
+            withTimeoutOrNull(8_000L) {
+                app.coordinator.onRemotePayloadReceived(payload, SyncCoordinator.CHANNEL_FCM)
+            }
         }
+    }
+
+    override fun onDestroy() {
+        fcmScope.cancel()
+        super.onDestroy()
     }
 
     companion object {

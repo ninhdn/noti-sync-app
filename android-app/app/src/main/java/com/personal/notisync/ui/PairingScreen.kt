@@ -64,6 +64,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
+import com.google.zxing.DecodeHintType
 import com.google.zxing.MultiFormatReader
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
@@ -75,6 +76,8 @@ import com.personal.notisync.model.PairingPayload
 import com.personal.notisync.service.SyncKeepAliveService
 import kotlinx.coroutines.launch
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 @Composable
 fun PairingScreen(
@@ -245,10 +248,15 @@ fun PairingScreen(
                 ) {
                     Button(
                         onClick = {
+                            val err = validateServerUrl(serverUrl)
+                            if (err != null) {
+                                statusBanner = err
+                                return@Button
+                            }
                             val newRoom = AesCipher.generateRoomId()
                             val newKey = AesCipher.generateAesKeyBase64()
                             showScanner = false
-                            applyAndConnect(newRoom, newKey, serverUrl)
+                            applyAndConnect(newRoom, newKey, serverUrl.trim().trimEnd('/'))
                         },
                         modifier = Modifier.weight(1f),
                     ) {
@@ -281,6 +289,44 @@ fun PairingScreen(
                     }
                 }
 
+                if (roomId.isNotBlank() && aesKey.isNotBlank()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                val err = validateServerUrl(serverUrl)
+                                if (err != null) {
+                                    statusBanner = err
+                                    return@OutlinedButton
+                                }
+                                applyAndConnect(roomId, aesKey, serverUrl.trim().trimEnd('/'))
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Lưu & Kết nối lại")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    app.coordinator.unregisterSelfFromServer()
+                                    SyncKeepAliveService.stop(context)
+                                    app.prefs.clearPairing()
+                                    roomId = ""
+                                    aesKey = ""
+                                    showScanner = false
+                                    statusBanner = "Đã ngắt ghép đôi thiết bị."
+                                    onPairedChanged()
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Ngắt ghép đôi")
+                        }
+                    }
+                }
+
                 if (showScanner) {
                     Box(
                         modifier = Modifier
@@ -303,6 +349,7 @@ fun PairingScreen(
                                     .onFailure {
                                         statusBanner = "Mã QR không hợp lệ: ${it.message}"
                                     }
+                                    .isSuccess
                             },
                         )
                     }
@@ -388,18 +435,45 @@ fun PairingScreen(
     }
 }
 
+private fun validateServerUrl(raw: String): String? {
+    val trimmed = raw.trim().trimEnd('/')
+    if (!trimmed.startsWith("https://", ignoreCase = true) &&
+        !trimmed.startsWith("http://", ignoreCase = true)
+    ) {
+        return "URL Cloudflare Worker phải bắt đầu bằng https:// hoặc http://"
+    }
+    if (trimmed.contains("example.workers.dev", ignoreCase = true)) {
+        return "Vui lòng thay URL mẫu example.workers.dev bằng URL Worker thực tế của bạn."
+    }
+    return null
+}
+
 @Composable
 private fun OfflineQrScannerView(
-    onQrDetected: (String) -> Unit,
+    onQrDetected: (String) -> Boolean,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
-    val reader = remember { MultiFormatReader() }
-    val detectedOnce = remember { mutableStateOf(false) }
+    val reader = remember {
+        MultiFormatReader().apply {
+            setHints(
+                mapOf(
+                    DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+                    DecodeHintType.TRY_HARDER to true,
+                ),
+            )
+        }
+    }
+    val detectedOnce = remember { AtomicBoolean(false) }
+    val lastRejectedAtMs = remember { AtomicLong(0L) }
+    val cameraProviderRef = remember { mutableStateOf<ProcessCameraProvider?>(null) }
 
     DisposableEffect(Unit) {
-        onDispose { cameraExecutor.shutdown() }
+        onDispose {
+            runCatching { cameraProviderRef.value?.unbindAll() }
+            cameraExecutor.shutdown()
+        }
     }
 
     AndroidView(
@@ -410,6 +484,7 @@ private fun OfflineQrScannerView(
             cameraProviderFuture.addListener({
                 val provider = runCatching { cameraProviderFuture.get() }.getOrNull()
                     ?: return@addListener
+                cameraProviderRef.value = provider
 
                 val preview = Preview.Builder().build().also {
                     it.surfaceProvider = previewView.surfaceProvider
@@ -422,28 +497,60 @@ private fun OfflineQrScannerView(
 
                 analysis.setAnalyzer(cameraExecutor) { imageProxy ->
                     try {
-                        if (detectedOnce.value) return@setAnalyzer
+                        if (detectedOnce.get()) return@setAnalyzer
+                        val now = System.currentTimeMillis()
+                        if (now - lastRejectedAtMs.get() < 1500L) return@setAnalyzer
+
                         val plane = imageProxy.planes.firstOrNull() ?: return@setAnalyzer
+                        val width = imageProxy.width
+                        val height = imageProxy.height
+                        val rowStride = plane.rowStride
+                        val pixelStride = plane.pixelStride
                         val buffer = plane.buffer
-                        val data = ByteArray(buffer.remaining())
-                        buffer.get(data)
+                        val data = ByteArray(width * height)
+
+                        if (pixelStride == 1 && rowStride == width) {
+                            buffer.get(data, 0, minOf(data.size, buffer.remaining()))
+                        } else {
+                            val rowBuffer = ByteArray(rowStride)
+                            for (row in 0 until height) {
+                                val remaining = buffer.remaining()
+                                if (remaining <= 0) break
+                                val toRead = minOf(rowStride, remaining)
+                                buffer.get(rowBuffer, 0, toRead)
+                                val dstOffset = row * width
+                                if (pixelStride == 1) {
+                                    System.arraycopy(rowBuffer, 0, data, dstOffset, minOf(width, toRead))
+                                } else {
+                                    for (col in 0 until width) {
+                                        val srcIdx = col * pixelStride
+                                        if (srcIdx < toRead) {
+                                            data[dstOffset + col] = rowBuffer[srcIdx]
+                                        }
+                                    }
+                                }
+                            }
+                        }
 
                         val source = PlanarYUVLuminanceSource(
                             data,
-                            plane.rowStride,
-                            imageProxy.height,
+                            width,
+                            height,
                             0,
                             0,
-                            imageProxy.width,
-                            imageProxy.height,
+                            width,
+                            height,
                             false,
                         )
                         val bitmap = BinaryBitmap(HybridBinarizer(source))
                         val result = runCatching { reader.decodeWithState(bitmap) }.getOrNull()
                         if (result != null && result.text.isNotBlank()) {
-                            detectedOnce.value = true
+                            val text = result.text
+                            lastRejectedAtMs.set(now)
                             ContextCompat.getMainExecutor(context).execute {
-                                onQrDetected(result.text)
+                                if (!detectedOnce.get() && onQrDetected(text)) {
+                                    detectedOnce.set(true)
+                                }
                             }
                         }
                     } finally {

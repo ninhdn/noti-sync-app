@@ -21,8 +21,13 @@ class OutboxSyncWorker(
 
         val flushed = runCatching { app.coordinator.flushOutbox() }.getOrElse { -1 }
         runCatching { app.coordinator.pullPendingAndAck() }
+        val remaining = runCatching { app.database.syncDao().getOutboxCount() }.getOrDefault(0)
 
-        return if (flushed < 0) Result.retry() else Result.success()
+        return if ((flushed < 0 || remaining > 0) && runAttemptCount < 10) {
+            Result.retry()
+        } else {
+            Result.success()
+        }
     }
 
     companion object {

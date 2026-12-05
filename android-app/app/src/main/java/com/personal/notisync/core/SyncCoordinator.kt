@@ -65,17 +65,43 @@ class SyncCoordinator(
         return apiClient.registerDevice(prefs.serverUrl, prefs.roomId, authToken, req)
     }
 
+    suspend fun unregisterSelfFromServer(): Result<Unit> {
+        if (!prefs.isPaired()) {
+            return Result.success(Unit)
+        }
+        val authToken = AesCipher.deriveRoomAuthToken(prefs.roomId, prefs.aesKeyBase64)
+        return apiClient.unregisterDevice(
+            serverUrl = prefs.serverUrl,
+            roomId = prefs.roomId,
+            authToken = authToken,
+            deviceId = prefs.deviceId,
+        )
+    }
+
     suspend fun onLocalNotificationCaptured(
         candidate: NotificationCandidate,
+        bypassFilter: Boolean = false,
     ): OutboundOutcome {
-        val decision = NotificationFilter.shouldForward(
-            candidate = candidate,
-            ownPackageName = ownPackageName,
-            filterMode = prefs.filterMode,
-            selectedPackages = prefs.selectedPackages,
-        )
-        if (decision is FilterDecision.Skip) {
-            return OutboundOutcome.Skipped(decision.reason)
+        if (bypassFilter) {
+            if (candidate.packageName == ownPackageName) {
+                return OutboundOutcome.Skipped("self_package")
+            }
+            if (candidate.isSyncedExtra) {
+                return OutboundOutcome.Skipped("synced_extra")
+            }
+            if (candidate.title.isBlank() && candidate.body.isBlank()) {
+                return OutboundOutcome.Skipped("empty")
+            }
+        } else {
+            val decision = NotificationFilter.shouldForward(
+                candidate = candidate,
+                ownPackageName = ownPackageName,
+                filterMode = prefs.filterMode,
+                selectedPackages = prefs.selectedPackages,
+            )
+            if (decision is FilterDecision.Skip) {
+                return OutboundOutcome.Skipped(decision.reason)
+            }
         }
         if (!prefs.syncEnabled) {
             return OutboundOutcome.Skipped("sync_disabled")
@@ -328,8 +354,13 @@ class SyncCoordinator(
         if (pending.isEmpty()) return 0
 
         val authToken = AesCipher.deriveRoomAuthToken(prefs.roomId, prefs.aesKeyBase64)
+        val now = clockMs()
         var flushed = 0
         for (item in pending) {
+            if (now - item.createdAt > OUTBOX_TTL_MS) {
+                dao.deleteOutboxBySyncId(item.syncId)
+                continue
+            }
             val payload = runCatching {
                 json.decodeFromString<SyncPayload>(item.payloadJson)
             }.getOrNull()
@@ -411,7 +442,7 @@ class SyncCoordinator(
             isSyncedExtra = false,
             timestamp = now,
         )
-        return onLocalNotificationCaptured(candidate)
+        return onLocalNotificationCaptured(candidate, bypassFilter = true)
     }
 
     private suspend fun bestEffortAck(syncIds: List<String>) {
@@ -446,6 +477,7 @@ class SyncCoordinator(
 
     companion object {
         const val DEDUP_WINDOW_MS = 3 * 60 * 1000L
+        const val OUTBOX_TTL_MS = 24 * 60 * 60 * 1000L
         const val LOCAL_DEBOUNCE_WINDOW_MS = 1500L
         const val MAX_LOG_ENTRIES = 50
 

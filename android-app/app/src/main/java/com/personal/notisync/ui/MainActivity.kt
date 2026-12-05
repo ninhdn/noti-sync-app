@@ -32,6 +32,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -45,6 +46,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.personal.notisync.NotiSyncApp
 import com.personal.notisync.core.OutboundOutcome
 import com.personal.notisync.crypto.AesCipher
@@ -139,6 +143,7 @@ private fun DashboardScreen(
 ) {
     val scope = rememberCoroutineScope()
     val dao = app.database.syncDao()
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     val logs by dao.observeRecentLogs(50).collectAsState(initial = emptyList())
     val outboxCount by dao.observeOutboxCount().collectAsState(initial = 0)
@@ -148,11 +153,25 @@ private fun DashboardScreen(
     var syncEnabled by remember { mutableStateOf(app.prefs.syncEnabled) }
     var peers by remember { mutableStateOf<List<DeviceStatusDto>>(emptyList()) }
     var actionFeedback by remember { mutableStateOf<String?>(null) }
+    var listenerPermEnabled by remember {
+        mutableStateOf(NotiCatcherService.isNotificationListenerEnabled(app))
+    }
+    var resumeRefreshKey by remember { mutableIntStateOf(0) }
 
-    val listenerPermEnabled = NotiCatcherService.isNotificationListenerEnabled(app)
     val isPaired = app.prefs.isPaired()
 
-    LaunchedEffect(refreshTrigger, isPaired) {
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                listenerPermEnabled = NotiCatcherService.isNotificationListenerEnabled(app)
+                resumeRefreshKey++
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(refreshTrigger, resumeRefreshKey, isPaired) {
         if (isPaired) {
             val authToken = AesCipher.deriveRoomAuthToken(
                 app.prefs.roomId,
@@ -162,6 +181,8 @@ private fun DashboardScreen(
                 .onSuccess { status ->
                     peers = status.devices.filter { it.deviceId != app.prefs.deviceId }
                 }
+        } else {
+            peers = emptyList()
         }
     }
 
@@ -293,7 +314,23 @@ private fun DashboardScreen(
                             val flushed = app.coordinator.flushOutbox()
                             val pulled = app.coordinator.pullPendingAndAck()
                             app.webSocketClient.reconnectNow()
-                            actionFeedback = "Đồng bộ xong: đẩy $flushed tin Outbox, kéo $pulled tin mới."
+                            val authToken = AesCipher.deriveRoomAuthToken(
+                                app.prefs.roomId,
+                                app.prefs.aesKeyBase64,
+                            )
+                            val statusRes = app.apiClient.getStatus(
+                                app.prefs.serverUrl,
+                                app.prefs.roomId,
+                                authToken,
+                            )
+                            statusRes.onSuccess { status ->
+                                peers = status.devices.filter { it.deviceId != app.prefs.deviceId }
+                            }
+                            actionFeedback = if (statusRes.isSuccess) {
+                                "Đồng bộ xong: đẩy $flushed tin Outbox, kéo $pulled tin mới."
+                            } else {
+                                "Đẩy $flushed tin Outbox, kéo $pulled tin mới (không cập nhật được trạng thái server: ${statusRes.exceptionOrNull()?.message})."
+                            }
                         }
                     },
                     modifier = Modifier.weight(1f),

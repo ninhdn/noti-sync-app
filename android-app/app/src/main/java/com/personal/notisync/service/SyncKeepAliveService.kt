@@ -31,6 +31,7 @@ import kotlinx.coroutines.launch
 class SyncKeepAliveService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var connectJob: Job? = null
     private var rebindMonitorJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -45,6 +46,7 @@ class SyncKeepAliveService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            connectJob?.cancel()
             (applicationContext as? NotiSyncApp)?.webSocketClient?.stop()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -107,24 +109,25 @@ class SyncKeepAliveService : Service() {
         val app = applicationContext as? NotiSyncApp ?: return
         val prefs = app.prefs
         if (!prefs.isPaired() || !prefs.syncEnabled) {
+            connectJob?.cancel()
             app.webSocketClient.stop()
             return
         }
 
         val authToken = AesCipher.deriveRoomAuthToken(prefs.roomId, prefs.aesKeyBase64)
-        serviceScope.launch {
+        val pingSec = if (prefs.isChinaRomMode) 20L else 25L
+        connectJob?.cancel()
+        connectJob = serviceScope.launch {
             app.coordinator.registerSelfWithServer()
-            app.coordinator.flushOutbox()
-            app.coordinator.pullPendingAndAck()
+            app.webSocketClient.start(
+                serverUrl = prefs.serverUrl,
+                roomId = prefs.roomId,
+                authToken = authToken,
+                deviceId = prefs.deviceId,
+                sinceProvider = { 0L },
+                pingIntervalSeconds = pingSec,
+            )
         }
-
-        app.webSocketClient.start(
-            serverUrl = prefs.serverUrl,
-            roomId = prefs.roomId,
-            authToken = authToken,
-            deviceId = prefs.deviceId,
-            sinceProvider = { prefs.lastReceivedTimestamp },
-        )
     }
 
     private fun registerNetworkCallback() {
@@ -138,6 +141,7 @@ class SyncKeepAliveService : Service() {
                 val app = applicationContext as? NotiSyncApp ?: return
                 if (!app.prefs.isPaired() || !app.prefs.syncEnabled) return
                 serviceScope.launch {
+                    app.coordinator.registerSelfWithServer()
                     app.coordinator.flushOutbox()
                     app.coordinator.pullPendingAndAck()
                     app.webSocketClient.reconnectNow()

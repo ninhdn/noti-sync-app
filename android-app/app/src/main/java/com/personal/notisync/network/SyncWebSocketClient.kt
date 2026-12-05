@@ -12,7 +12,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -39,13 +41,22 @@ private data class WsSyncEnvelope(
     val payload: SyncPayload? = null,
 )
 
+@Serializable
+private data class WsAckFrame(
+    val type: String = "ack",
+    @SerialName("sync_ids") val syncIds: List<String>,
+)
+
 class SyncWebSocketClient(
     private val pingIntervalSeconds: Long = 20L,
     private val onPayloadReceived: suspend (SyncPayload) -> Unit,
     private val onConnected: suspend () -> Unit = {},
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val json = Json { ignoreUnknownKeys = true }
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
     private val inboundChannel = Channel<String>(Channel.UNLIMITED)
 
     init {
@@ -56,13 +67,21 @@ class SyncWebSocketClient(
         }
     }
 
-    private val okHttpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.MILLISECONDS)
-        .writeTimeout(10, TimeUnit.SECONDS)
-        .pingInterval(pingIntervalSeconds, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(true)
-        .build()
+    @Volatile
+    private var currentPingIntervalSeconds: Long = pingIntervalSeconds
+
+    @Volatile
+    private var okHttpClient: OkHttpClient = buildClient(pingIntervalSeconds)
+
+    private fun buildClient(intervalSeconds: Long): OkHttpClient {
+        return OkHttpClient.Builder()
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
+            .pingInterval(intervalSeconds, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
 
     private val _state = MutableStateFlow(WsConnectionState.DISCONNECTED)
     val state: StateFlow<WsConnectionState> = _state.asStateFlow()
@@ -83,8 +102,18 @@ class SyncWebSocketClient(
         val roomId: String,
         val authToken: String,
         val deviceId: String,
+        val pingIntervalSeconds: Long,
         val sinceProvider: () -> Long,
-    )
+    ) {
+        fun sameEndpoint(other: ConnectionConfig?): Boolean {
+            if (other == null) return false
+            return serverUrl == other.serverUrl &&
+                roomId == other.roomId &&
+                authToken == other.authToken &&
+                deviceId == other.deviceId &&
+                pingIntervalSeconds == other.pingIntervalSeconds
+        }
+    }
 
     fun start(
         serverUrl: String,
@@ -92,8 +121,28 @@ class SyncWebSocketClient(
         authToken: String,
         deviceId: String,
         sinceProvider: () -> Long = { 0L },
+        pingIntervalSeconds: Long = currentPingIntervalSeconds,
     ) {
-        currentConfig = ConnectionConfig(serverUrl, roomId, authToken, deviceId, sinceProvider)
+        val newConfig = ConnectionConfig(
+            serverUrl = serverUrl,
+            roomId = roomId,
+            authToken = authToken,
+            deviceId = deviceId,
+            pingIntervalSeconds = pingIntervalSeconds,
+            sinceProvider = sinceProvider,
+        )
+        if (running.get() &&
+            (_state.value == WsConnectionState.CONNECTED || _state.value == WsConnectionState.CONNECTING) &&
+            newConfig.sameEndpoint(currentConfig)
+        ) {
+            currentConfig = newConfig
+            return
+        }
+        if (pingIntervalSeconds != currentPingIntervalSeconds) {
+            currentPingIntervalSeconds = pingIntervalSeconds
+            okHttpClient = buildClient(pingIntervalSeconds)
+        }
+        currentConfig = newConfig
         running.set(true)
         reconnectAttempt.set(0)
         connectInternal()
@@ -117,8 +166,8 @@ class SyncWebSocketClient(
 
     fun sendAck(syncIds: List<String>) {
         if (syncIds.isEmpty()) return
-        val idsJson = syncIds.joinToString(",") { "\"$it\"" }
-        activeSocket?.send("{\"type\":\"ack\",\"sync_ids\":[$idsJson]}")
+        val frame = json.encodeToString(WsAckFrame(syncIds = syncIds))
+        activeSocket?.send(frame)
     }
 
     private fun closeActiveSocketOnly() {
@@ -185,10 +234,11 @@ class SyncWebSocketClient(
     }
 
     private fun startHeartbeatLoop(ws: WebSocket) {
+        val intervalMs = currentPingIntervalSeconds * 1000L
         heartbeatJob?.cancel()
         heartbeatJob = scope.launch {
             while (isActive && running.get() && activeSocket === ws) {
-                delay(pingIntervalSeconds * 1000L)
+                delay(intervalMs)
                 if (activeSocket === ws) {
                     val ok = runCatching { ws.send("{\"type\":\"ping\"}") }.getOrDefault(false)
                     if (!ok) {

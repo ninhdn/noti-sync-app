@@ -7,6 +7,15 @@ import type { Env, SyncPayload } from '../src/types';
 
 class InMemoryStorage {
   private map = new Map<string, unknown>();
+  private alarmTs: number | null = null;
+
+  async getAlarm(): Promise<number | null> {
+    return this.alarmTs;
+  }
+
+  async setAlarm(scheduledTime: number | Date): Promise<void> {
+    this.alarmTs = typeof scheduledTime === 'number' ? scheduledTime : scheduledTime.getTime();
+  }
 
   async get<T = unknown>(key: string): Promise<T | undefined> {
     const val = this.map.get(key);
@@ -132,9 +141,24 @@ describe('backend-worker SyncRoomDO & FCM HTTP v1', () => {
           return;
         }
         if (req.url === '/fcm/send') {
+          const parsed = JSON.parse(rawBody) as { message?: { token?: string } };
+          if (parsed.message?.token === 'fcm-token-unregistered') {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                error: {
+                  code: 404,
+                  message: 'Requested entity was not found.',
+                  status: 'NOT_FOUND',
+                  details: [{ errorCode: 'UNREGISTERED' }],
+                },
+              }),
+            );
+            return;
+          }
           capturedFcmRequests.push({
             auth: req.headers.authorization ?? '',
-            body: JSON.parse(rawBody) as Record<string, unknown>,
+            body: parsed as Record<string, unknown>,
           });
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ name: 'projects/test/messages/1' }));
@@ -523,5 +547,167 @@ describe('backend-worker SyncRoomDO & FCM HTTP v1', () => {
     );
     expect(res.ok).toBe(false);
     expect(res.skipped).toBe(true);
+  });
+
+  it('rejects ?auth= query param on HTTP endpoints (only allowed on /ws)', async () => {
+    const state = new MockDurableObjectState();
+    const room = new SyncRoomDO(state as unknown as DurableObjectState, createEnv());
+    const auth = 'query-auth-secret-token';
+
+    await room.fetch(
+      new Request('https://do.local/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Room-Auth': auth },
+        body: JSON.stringify({ device_id: 'poco', device_name: 'POCO' }),
+      }),
+    );
+
+    const statusQueryResp = await room.fetch(
+      new Request(`https://do.local/status?auth=${encodeURIComponent(auth)}`),
+    );
+    expect(statusQueryResp.status).toBe(401);
+
+    const statusHeaderResp = await room.fetch(
+      new Request('https://do.local/status', {
+        headers: { 'X-Room-Auth': auth },
+      }),
+    );
+    expect(statusHeaderResp.status).toBe(200);
+  });
+
+  it('rejects oversized or invalid SyncPayload with 400', async () => {
+    const state = new MockDurableObjectState();
+    const room = new SyncRoomDO(state as unknown as DurableObjectState, createEnv());
+    const auth = 'oversize-payload-auth';
+
+    await room.fetch(
+      new Request('https://do.local/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Room-Auth': auth },
+        body: JSON.stringify({ device_id: 'poco', device_name: 'POCO' }),
+      }),
+    );
+
+    const badResp = await room.fetch(
+      new Request('https://do.local/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Room-Auth': auth },
+        body: JSON.stringify(
+          makePayload({
+            body_encrypted: 'A'.repeat(20_000),
+          }),
+        ),
+      }),
+    );
+    expect(badResp.status).toBe(400);
+  });
+
+  it('clears stale fcm_token when FCM returns 404 UNREGISTERED', async () => {
+    clearFcmTokenCache();
+    const state = new MockDurableObjectState();
+    const room = new SyncRoomDO(state as unknown as DurableObjectState, createEnv());
+    const auth = 'fcm-unreg-token-auth';
+
+    await room.fetch(
+      new Request('https://do.local/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Room-Auth': auth },
+        body: JSON.stringify({
+          device_id: 'poco',
+          device_name: 'POCO',
+          fcm_token: 'fcm-token-unregistered',
+        }),
+      }),
+    );
+    await room.fetch(
+      new Request('https://do.local/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Room-Auth': auth },
+        body: JSON.stringify({ device_id: 'mi15', device_name: 'Mi 15 Pro' }),
+      }),
+    );
+
+    await room.fetch(
+      new Request('https://do.local/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Room-Auth': auth },
+        body: JSON.stringify(makePayload({ source_device_id: 'mi15' })),
+      }),
+    );
+
+    const statusResp = await room.fetch(
+      new Request('https://do.local/status', { headers: { 'X-Room-Auth': auth } }),
+    );
+    const statusJson = (await statusResp.json()) as {
+      devices: Array<{ device_id: string; fcm_token?: string }>;
+    };
+    const poco = statusJson.devices.find((d) => d.device_id === 'poco');
+    expect(poco?.fcm_token).toBeUndefined();
+  });
+
+  it('unregisters device via POST /unregister and closes its WebSocket', async () => {
+    const state = new MockDurableObjectState();
+    const room = new SyncRoomDO(state as unknown as DurableObjectState, createEnv());
+    const auth = 'unregister-device-auth';
+
+    await room.fetch(
+      new Request('https://do.local/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Room-Auth': auth },
+        body: JSON.stringify({ device_id: 'poco', device_name: 'POCO' }),
+      }),
+    );
+    const pocoWs = new MockWebSocket();
+    state.acceptWebSocket(pocoWs, ['poco']);
+
+    const unregResp = await room.fetch(
+      new Request('https://do.local/unregister', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Room-Auth': auth },
+        body: JSON.stringify({ device_id: 'poco' }),
+      }),
+    );
+    expect(unregResp.status).toBe(200);
+    expect(((await unregResp.json()) as { removed: boolean }).removed).toBe(true);
+    expect(pocoWs.closed).toBe(true);
+
+    const statusResp = await room.fetch(
+      new Request('https://do.local/status', { headers: { 'X-Room-Auth': auth } }),
+    );
+    const statusJson = (await statusResp.json()) as { devices: unknown[] };
+    expect(statusJson.devices).toHaveLength(0);
+  });
+
+  it('alarm() prunes expired queue items and seen_ids', async () => {
+    const state = new MockDurableObjectState();
+    const room = new SyncRoomDO(
+      state as unknown as DurableObjectState,
+      createEnv({ QUEUE_TTL_MS: '40' }),
+    );
+    const auth = 'alarm-cleanup-auth-token';
+
+    await room.fetch(
+      new Request('https://do.local/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Room-Auth': auth },
+        body: JSON.stringify({ device_id: 'poco', device_name: 'POCO' }),
+      }),
+    );
+    await room.fetch(
+      new Request('https://do.local/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Room-Auth': auth },
+        body: JSON.stringify(makePayload({ sync_id: 'alarm_expire_1', source_device_id: 'poco' })),
+      }),
+    );
+    expect(await state.storage.getAlarm()).not.toBeNull();
+
+    await new Promise((r) => setTimeout(r, 70));
+    await room.alarm();
+
+    const rawItem = await state.storage.get('q:alarm_expire_1');
+    const seenIds = await state.storage.get<Record<string, number>>('seen_ids');
+    expect(rawItem).toBeUndefined();
+    expect(seenIds?.['alarm_expire_1']).toBeUndefined();
   });
 });

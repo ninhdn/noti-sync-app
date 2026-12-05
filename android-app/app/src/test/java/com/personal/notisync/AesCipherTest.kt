@@ -25,6 +25,13 @@ class AesCipherTest {
     }
 
     @Test
+    fun encryptDecryptRoundtripSupportsEmptyString() {
+        val key = AesCipher.generateAesKeyBase64()
+        val enc = AesCipher.encrypt("", key)
+        assertEquals("", AesCipher.decrypt(enc, key))
+    }
+
+    @Test
     fun decryptRejectsWrongKeyAndTamperedCiphertext() {
         val key1 = AesCipher.generateAesKeyBase64()
         val key2 = AesCipher.generateAesKeyBase64()

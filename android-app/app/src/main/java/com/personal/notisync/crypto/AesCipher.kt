@@ -61,7 +61,7 @@ object AesCipher {
     fun decrypt(ciphertextBase64: String, keyBase64: String): String {
         val keyBytes = decodeKey(keyBase64)
         val combined = Base64.getDecoder().decode(ciphertextBase64.trim())
-        require(combined.size > GCM_IV_LENGTH + 16) {
+        require(combined.size >= GCM_IV_LENGTH + 16) {
             "Ciphertext too short"
         }
 

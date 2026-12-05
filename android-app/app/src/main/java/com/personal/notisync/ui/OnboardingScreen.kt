@@ -132,11 +132,11 @@ fun OnboardingScreen(app: NotiSyncApp) {
             granted = hasListenerAccess,
             actionLabel = "Mở Cài đặt Thông báo",
             onAction = {
-                context.startActivity(XiaomiOptimizationHelper.notificationListenerSettingsIntent())
+                safeStartActivity(context, XiaomiOptimizationHelper.notificationListenerSettingsIntent())
             },
             secondaryLabel = "Mở Thông tin App (Restricted Settings)",
             onSecondary = {
-                context.startActivity(XiaomiOptimizationHelper.appInfoSettingsIntent(context))
+                safeStartActivity(context, XiaomiOptimizationHelper.appInfoSettingsIntent(context))
             },
         )
 
@@ -146,7 +146,8 @@ fun OnboardingScreen(app: NotiSyncApp) {
             granted = ignoringBattery,
             actionLabel = "Tắt tối ưu hóa pin",
             onAction = {
-                context.startActivity(
+                safeStartActivity(
+                    context,
                     XiaomiOptimizationHelper.ignoreBatteryOptimizationIntent(context),
                 )
             },
@@ -164,7 +165,7 @@ fun OnboardingScreen(app: NotiSyncApp) {
                 )
                 Button(
                     onClick = {
-                        context.startActivity(XiaomiOptimizationHelper.miuiAutostartIntent(context))
+                        safeStartActivity(context, XiaomiOptimizationHelper.miuiAutostartIntent(context))
                     },
                     modifier = Modifier.fillMaxWidth(),
                 ) {
@@ -172,7 +173,7 @@ fun OnboardingScreen(app: NotiSyncApp) {
                 }
                 OutlinedButton(
                     onClick = {
-                        context.startActivity(XiaomiOptimizationHelper.miuiBatterySaverIntent(context))
+                        safeStartActivity(context, XiaomiOptimizationHelper.miuiBatterySaverIntent(context))
                     },
                     modifier = Modifier.fillMaxWidth(),
                 ) {
@@ -180,7 +181,8 @@ fun OnboardingScreen(app: NotiSyncApp) {
                 }
                 OutlinedButton(
                     onClick = {
-                        context.startActivity(
+                        safeStartActivity(
+                            context,
                             XiaomiOptimizationHelper.miuiOtherPermissionsIntent(context),
                         )
                     },
@@ -236,6 +238,16 @@ private fun PermissionStepCard(
                     Text(secondaryLabel)
                 }
             }
+        }
+    }
+}
+
+private fun safeStartActivity(context: android.content.Context, intent: android.content.Intent) {
+    runCatching {
+        context.startActivity(intent)
+    }.onFailure {
+        runCatching {
+            context.startActivity(XiaomiOptimizationHelper.appInfoSettingsIntent(context))
         }
     }
 }

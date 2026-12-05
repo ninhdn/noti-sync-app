@@ -76,6 +76,11 @@ data class DeviceRegistrationRequest(
 )
 
 @Serializable
+data class DeviceUnregisterRequest(
+    @SerialName("device_id") val deviceId: String,
+)
+
+@Serializable
 data class SyncResponse(
     @SerialName("ok") val ok: Boolean = false,
     @SerialName("sync_id") val syncId: String = "",

@@ -3,6 +3,7 @@ package com.personal.notisync
 import com.personal.notisync.model.AckRequest
 import com.personal.notisync.model.AckResponse
 import com.personal.notisync.model.DeviceRegistrationRequest
+import com.personal.notisync.model.DeviceUnregisterRequest
 import com.personal.notisync.model.DeviceStatusDto
 import com.personal.notisync.model.PendingResponse
 import com.personal.notisync.model.RoomStatusResponse
@@ -95,6 +96,22 @@ class EmbeddedRelayServer(
                     val req = json.decodeFromString<DeviceRegistrationRequest>(call.receiveText())
                     room.devices[req.deviceId] = req
                     call.respondText("""{"ok":true}""", ContentType.Application.Json)
+                }
+
+                post("/api/rooms/{roomId}/unregister") {
+                    val roomId = call.parameters["roomId"] ?: ""
+                    val room = rooms[roomId]
+                    val auth = call.request.header("X-Room-Auth") ?: ""
+                    if (room == null || !verifyAuth(room, auth, allowInit = false)) {
+                        return@post call.respondText(
+                            """{"error":"unauthorized"}""",
+                            ContentType.Application.Json,
+                            HttpStatusCode.Unauthorized,
+                        )
+                    }
+                    val req = json.decodeFromString<DeviceUnregisterRequest>(call.receiveText())
+                    val removed = room.devices.remove(req.deviceId) != null
+                    call.respondText("""{"ok":true,"removed":$removed}""", ContentType.Application.Json)
                 }
 
                 get("/api/rooms/{roomId}/status") {
